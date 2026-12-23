@@ -63,10 +63,15 @@ const CONDUCTORS = {
 const HANDOFF = 0.35;     // chance the baton changes hands mid-sentence
 const HOME_VOWEL = 0.45;  // chance a line comes home to the passage's vowel
 const MOOD_HOLDS = 0.45;  // chance a ! ? or … carries into the next line
+// The tide: how readable each line is, 0 to 1. It drifts, so a passage can
+// wander into making sense and then let go. The book does this too.
+const TIDE_HOLDS = 0.72;  // how much clarity carries from one line to the next
+const TIDE_SWING = 0.34;  // how far it can move in one line
+const LET_GO = 0.12;      // chance the floor just drops out (or the fog lifts)
 const TRIES = 14;         // drafts per sentence; the best-sounding one wins
 
 // Words that stay out of swapping together: never let a line mix these two.
-const SEXUAL = /\b(fuck\w*|pecker\w*|puss\w*|cock\w*|dick\w*|cunt\w*|tit|tits|titt\w*|boob\w*|penis\w*|vagin\w*|vegina\w*|scrot\w*|testic\w*|anus|anal|nipple\w*|genital\w*|slut\w*|whore\w*|semen|sperm\w*|orgasm\w*|naked|nude\w*|crotch\w*|groin\w*|spank\w*|suck\w*|lick\w*|hump\w*|butt\w*|ass|asses|asshole\w*|breast\w*|sex\w*|erotic\w*|horny|panties|thong\w*|rape\w*|molest\w*|sensual\w*|lust\w*|seduc\w*|kiss\w*|virgin\w*|strip\w*|undress\w*|fondl\w*|grope\w*|lover\w*|booby|undies|underwear|sweaty)\b/i;
+const SEXUAL = /\b(twat\w*|cum|cums|cumming|fuck\w*|pecker\w*|puss\w*|cock\w*|dick\w*|cunt\w*|tit|tits|titt\w*|boob\w*|penis\w*|vagin\w*|vegina\w*|scrot\w*|testic\w*|anus|anal|nipple\w*|genital\w*|slut\w*|whore\w*|semen|sperm\w*|orgasm\w*|naked|nude\w*|crotch\w*|groin\w*|spank\w*|suck\w*|lick\w*|hump\w*|butt\w*|ass|asses|asshole\w*|breast\w*|sex\w*|erotic\w*|horny|panties|thong\w*|rape\w*|molest\w*|sensual\w*|lust\w*|seduc\w*|kiss\w*|virgin\w*|strip\w*|undress\w*|fondl\w*|grope\w*|lover\w*|booby|undies|underwear|sweaty)\b/i;
 const YOUNG = /\b(bab(y|ies)|kids?|child\w*|boy\w*|girl\w*|infant\w*|toddler\w*|teen\w*|fetus\w*|nephews?|nieces?|sons?|daughters?|minors?|youth\w*|pupils?|students?|school\w*|kinder\w*|preschool\w*|young\w*|junior\w*|juvenile\w*|lad|lads|lass|orphan\w*|newborn\w*|puberty|pubescent|adolescen\w*|underage\w*|grand(son|daughter|child)\w*|cub|tyke\w*)\b/i;
 const BAD_INVENTED = /(nigg|fagg?|kike|spic|chink|coon|tard|trann|dyke|gook|rape|jew|nazi|paki|pedo|slave|child|baby|boy|girl|kid|teen|infan)/;
 
@@ -110,14 +115,26 @@ class Bloom {
 
 class MustardMilkGenerator {
   constructor(m) {
-    this.gibberish = 0.12;
+    this.gibberish = 0.12; this.sense = 0.5; this.tide = 0.5; this.person = null;
+    const D = this.dim = m.dim, bytes = b => Int8Array.from(atob(b), ch => ch.charCodeAt(0));
+    const raw = bytes(m.vec), near = Object.create(null);
+    // What suits what: verbs and their objects, adjectives and their nouns
+    this.fit = {};
+    for (const r in m.fit) this.fit[r] = Float32Array.from(bytes(m.fit[r][1]), x => x * m.fit[r][0]);
+    m.vw.split(' ').forEach((w, i) => { near[w] = Float32Array.from(raw.subarray(i * D, i * D + D), x => x / 127); });
     this.lex = {}; this.byWord = Object.create(null);
     for (const t in m.lex) {
-      this.lex[t] = m.lex[t].map(([w, f, p, v, s, c, e, x]) =>
-        ({ w, t, p, x, f: Math.sqrt(f), v: v.split('.'), s, c, e }));
+      this.lex[t] = m.lex[t].map(([w, f, p, v, s, c, e, x, tr]) =>
+        ({ w, t, p, x, f: Math.sqrt(f), v: v.split('.'), s, c, e, tr, m: near[w.toLowerCase()] }));
       for (const o of this.lex[t]) (this.byWord[o.w.toLowerCase()] ??= []).push(o);
     }
-    this.shapes = m.sk.map(s => s.split(' '));
+    this.shapes = m.sk.map((s, i) => Object.assign(s.split(' '), {
+      orig: m.og[i].split(' '),
+      rel: m.rl[i] ? m.rl[i].split(' ').map(x => [x[0], ...x.slice(1).split('-').map(Number)]) : [],
+    }));
+    this.clear = m.ck.map(i => this.shapes[i]);
+    // Subjects a passage can be about
+    this.subjects = this.lex.NN.concat(this.lex.NNS).filter(o => o.m && o.f > 1.3 && !o.x);
     this.byEnd = {};
     for (const s of this.shapes) (this.byEnd[s[s.length - 1].slice(-1)] ??= []).push(s);
     this.moves = m.mv; this.homes = m.home; this.shockAt = m.shock;
@@ -141,6 +158,15 @@ class MustardMilkGenerator {
 
   newPassage() {
     this.last = null; this.memory = []; this.trail = []; this.home = weighted(this.homes); this.lead = null;
+    this.tide = this._tideTo(Math.random()); this.person = null;
+    this.topic = pick(this.subjects).m.slice();
+  }
+
+  _tideTo(x) { return Math.max(0, Math.min(1, x + (this.sense - 0.5) * 1.1)); }
+  _turnTide() {
+    const base = this._tideTo(0.5);
+    this.tide = chance(LET_GO) ? this._tideTo(Math.random())
+      : Math.max(0, Math.min(1, base + (this.tide - base) * TIDE_HOLDS + (Math.random() - 0.5) * 2 * TIDE_SWING));
   }
 
   // ── Inventing words ──
@@ -180,13 +206,20 @@ class MustardMilkGenerator {
 
   // ── Choosing a sentence shape ──
   _shape({ min = 2, max = 26, end = null, starts = null }) {
+    const lucid = this.tide > 0.5;
     const fits = s => { const n = s.filter(x => !/^~?[.,!?…;:]+$/.test(x)).length; return n >= min && n <= max && (!starts || starts(s)); };
-    const pool = end ? this.byEnd[end] : this.shapes;
+    let pool = end ? this.byEnd[end] : this.shapes;
+    if (lucid) {
+      let c = this.clear.filter(s => (!end || s[s.length - 1].slice(-1) === end) && fits(s));
+      const same = this.person && chance(0.55) ? c.filter(s => s[0] === this.person) : []; // stay with whoever this is about
+      if (same.length > 7) c = same;
+      if (c.length > 7) return pick(c);
+    }
     let a = null;
     for (let i = 0; i < 80 && !a; i++) { const s = pick(pool); if (fits(s)) a = s; }
     if (!a) a = pick(pool.filter(fits).length ? pool.filter(fits) : pool);
     // Splice: start one shape, finish with another that shares a joint
-    if (chance(0.45)) {
+    if (chance(0.55 * (1 - this.tide))) {
       const joints = a.map((x, i) => i > 1 && i < a.length - 2 && /^(~,|and|but|of|with|in|that|for|to|on|the|a|my|your)$/.test(x) ? i : -1).filter(i => i > 0);
       if (joints.length) {
         const i = pick(joints);
@@ -203,7 +236,7 @@ class MustardMilkGenerator {
 
   // "Heck into your bun" becomes "heck up into your bun"
   _crook(shape) {
-    const s = shape.slice(), spots = [];
+    const s = Object.assign(shape.slice(), { orig: shape.orig, rel: shape.rel }), spots = [];
     const verb = x => /^\|VB/.test(x || ''), object = x => /^(the|a|an|my|your|his|her|our|their|this|that|\|NN|\|JJ|\|NNP|\|NNS)$/.test(x || '');
     for (let i = 1; i < s.length - 1; i++) {
       if (PREPS.test(s[i]) && object(s[i + 1]) && !PREPS.test(s[i - 1])) spots.push([i, 1]);
@@ -221,14 +254,18 @@ class MustardMilkGenerator {
     if (this.lead) w[this.lead] *= 0.45;              // don't hog the baton
     if (this.trail.some(t => t.includes('rhyme'))) w.rhyme = 0;
     if (!this.last) { w.mirror = 0; w.echo = 0; }     // nothing to answer yet
-    w.gibberish *= Math.min(3, this.gibberish / 0.12);
+    w.gibberish *= Math.min(3, this.gibberish / 0.12) * 2 * (1 - this.tide);
+    w.crooked *= 1.5 - this.tide;
+    w.consonants *= 1.4 - this.tide * 0.8;
     return weighted(w);
   }
 
   // ── One draft ──
   _draft(shape, lead, opts) {
     const slots = shape.map((x, i) => [x, i]).filter(([x]) => x.replace('~', '')[0] === '|');
-    const n = slots.length;
+    const n = slots.length, tide = this.tide, sense = Math.max(0, tide - 0.25) / 0.75;
+    const like = (a, b) => { let s = 0; if (a && b) for (let i = 0; i < a.length; i++) s += a[i] * b[i]; return s; };
+    const topic = Math.hypot(...this.topic) || 1;
     const tail = pick(this.goodRimes); let bent = null, rhymed = 0;
     const swapAt = chance(HANDOFF) && n > 3 ? 1 + Math.floor(Math.random() * (n - 2)) : n;
     let lead2 = lead;
@@ -238,10 +275,11 @@ class MustardMilkGenerator {
     const alliter = pick(['B', 'P', 'M', 'S', 'K', 'T', 'D', 'F', 'G', 'L', 'R', 'W', 'H', 'CH', 'SH']);
     const echoWord = has('echo') || opts.seeds ? (opts.seeds || this.memory.slice(-8)) : [];
     let echoed = false, prev = null, prev2 = null;
-    const chosen = {}, used = new Set();
+    const chosen = {}, used = new Set(), at_ = [];
+    const D = this.dim, again = this.last && this.last.shape === shape;
 
     slots.forEach(([raw, at], k) => {
-      const tag = raw.replace(/^~?\|/, ''), who = k < swapAt ? lead : lead2;
+      const tag = raw.replace(/^~?\||\+$/g, ''), object = raw.endsWith('+'), who = k < swapAt ? lead : lead2;
       const pool = this.lex[tag];
       const final = k === n - 1;
       // The melody: which vowel does the ear want next?
@@ -249,8 +287,23 @@ class MustardMilkGenerator {
       if (!want && final && chance(HOME_VOWEL)) want = this.home;
       if (!want && prev) want = weighted(this.moves[prev.v[prev.s]] || this.homes);
       let word = null;
+      // What must this word get along with?
+      const ties = [];
+      if (sense) for (const [r, h, d] of shape.rel || []) {
+        const other = k === d ? at_[h] : k === h ? at_[d] : null;
+        if (!other || !other.m) continue;
+        const M = this.fit[r], v = new Float32Array(D);
+        for (let i = 0; i < D; i++) for (let j = 0; j < D; j++) {
+          if (k === d) v[j] += other.m[i] * M[i * D + j]; else v[i] += M[i * D + j] * other.m[j];
+        }
+        ties.push(v);
+      }
+      // Clear lines keep some of the book's own words, mostly verbs, as a spine
+      if (sense && shape.orig && k !== shockSlot && chance(sense * (/^VB/.test(tag) ? 0.75 : tag === 'NNP' ? 0.05 : 0.2) * (again ? 0.35 : 1))) {
+        word = (this.byWord[(shape.orig[k] || '').toLowerCase()] || []).find(o => o.t === tag && !used.has(o.w.toLowerCase())) || null;
+      }
 
-      if (!echoed && echoWord.length && !(who === 'shock' && k === shockSlot)) {
+      if (!word && !echoed && echoWord.length && !(who === 'shock' && k === shockSlot)) {
         const c = echoWord.filter(o => o.t === tag && !used.has(o.w));
         if (c.length) { word = pick(c); echoed = true; }
         else if (tag === 'NNS') { // bathroom... bathrooms
@@ -258,7 +311,7 @@ class MustardMilkGenerator {
           if (one.length) { const o = pick(one); word = { ...o, w: o.w + 's', t: 'NNS', e: o.e + 'Z' }; echoed = true; }
         }
       }
-      const pInv = Math.min(1, this.gibberish * (who === 'gibberish' ? 3.5 : 0.7) * (prev && prev.inv ? 2.2 : 1));
+      const pInv = Math.min(1, this.gibberish * (who === 'gibberish' ? 3.5 : 0.7) * (prev && prev.inv ? 2.2 : 1) * 3 * (1 - tide) ** 2);
       if (!word && k !== shockSlot && tag !== 'UH' && chance(pInv)) {
         // Invented words travel in bursts and often share an ending
         word = this.invent(tag, want, who === 'consonants' ? alliter : null, bent);
@@ -271,7 +324,7 @@ class MustardMilkGenerator {
       }
       if (!word) {
         let best = -1e9;
-        for (let i = 0; i < 16; i++) {
+        for (let i = 0; i < 16 + sense * 70; i++) {
           let o = pick(pool);
           if (k === shockSlot) { const r = pool.filter(x => x.x); if (r.length) o = pick(r); }
           if (used.has(o.w.toLowerCase())) continue;
@@ -279,13 +332,19 @@ class MustardMilkGenerator {
           let s = Math.random() * 1.2 + Math.min(o.f, 2) * 0.15;
           s += (v === want ? 1 : 0) * (who === 'vowels' ? 2.6 : 0.5);
           if (who === 'consonants') s += o.c === alliter ? 2.4 : 0;
+          if (sense) { // words that belong together, but not twins
+            const t = like(o.m, this.topic) / topic, near = prev ? like(o.m, prev.m) : 0;
+            s += sense * (3 * t + (ties.length ? 0.8 : 2.5) * (near > 0.72 ? -near : near) + (o.m ? 0 : -2.5));
+            for (const v of ties) s += sense * 2 * like(o.m, v);
+            if (/^VB/.test(tag) && !(o.tr & (object ? 1 : 2))) s -= 4 * sense; // "eat a bun", not "sleep a bun"
+          }
           if (prev) {
             const a = o.v.length, b = prev.v.length;
             if (who === 'rhythm') s += (a === 1) !== (b === 1) ? 1.8 : -0.6;
             else s += Math.max(a, b) >= 4 && Math.min(a, b) === 1 ? -0.4 : 0;
             if (o.e && o.e === prev.e && o.v[o.v.length - 1] === prev.v[prev.v.length - 1]) s += 0.3; // a passing rhyme
             if (prev2 && prev2.v[prev2.s] === v && prev.v[prev.s] === v) s -= 1.5;   // three alike is a rut
-            if (o.p >= 0 && Math.abs(o.p - prev.p) < 3) s -= 1.2;                     // they already met in the book
+            if (o.p >= 0 && Math.abs(o.p - prev.p) < 3) s -= 1.2 * (1 - sense);                     // they already met in the book
           }
           if (this.recent.includes(o.w)) s -= 2.5;
           if (o.x && k !== shockSlot) s -= 0.5;
@@ -293,7 +352,7 @@ class MustardMilkGenerator {
         }
       }
       word ||= pick(pool);
-      chosen[at] = word; used.add(word.w.toLowerCase());
+      chosen[at] = at_[k] = word; used.add(word.w.toLowerCase());
       prev2 = prev; prev = word;
     });
     return { shape, chosen, leads: swapAt < n ? [lead, lead2] : [lead], words: Object.values(chosen), echoed, rhymed };
@@ -338,6 +397,7 @@ class MustardMilkGenerator {
   }
 
   sentence(opts = {}) {
+    if (!opts.retry) this._turnTide();
     let lead = opts.lead || this._nextLead();
     let best = null, bestScore = -1e9;
     for (let t = 0; t < TRIES * 4 && (t < TRIES || !best); t++) {
@@ -362,9 +422,12 @@ class MustardMilkGenerator {
       const s = this._music(d);
       if (s > bestScore) { best = d; bestScore = s; }
     }
-    if (!best) return this.sentence({ ...opts, lead: 'vowels', starts: null });
+    if (!best) return this.sentence({ ...opts, retry: true, lead: 'vowels', starts: null });
     this.last = best; this.lead = lead;
-    this.trail.push(best.leads.join(' > '));
+    this.trail.push(best.leads.join(' > ') + ' ' + Math.round(this.tide * 100));
+    if (/^(i|you|he|she|we|they|it)$/i.test(best.shape[0])) this.person = best.shape[0];
+    const about = best.words.filter(o => o.m && /^NN/.test(o.t)); // the subject moves with what was said
+    if (about.length) this.topic = this.topic.map((x, i) => 0.7 * x + 0.3 * about.reduce((a, o) => a + o.m[i], 0) / about.length);
     this.memory.push(...best.words.filter(o => o.w.length > 3));
     this.recent.push(...best.words.map(o => o.w));
     if (this.recent.length > 160) this.recent.splice(0, this.recent.length - 160);
@@ -428,9 +491,12 @@ class MustardMilkGenerator {
     const keep = this.gibberish;
     if (words.length) this.gibberish = Math.min(1, Math.max(keep, strange.length / words.length));
     const heard = words.filter(w => w.length > 3).map(w => (this.byWord[w] ? this.byWord[w][0] : guessSound(w))).map(q => q.v[q.s]);
+    const about = words.map(w => (this.byWord[w] || []).find(o => o.m && /^NN/.test(o.t))).find(Boolean);
+    if (about) this.topic = about.m.slice();              // stay on their subject
+    if (strange.length > words.length / 2) this.tide = 0; // nonsense in, nonsense out
     if (heard.length) this.home = heard[heard.length - 1];
     const common = /^(what|this|that|with|from|have|your|about|think|know|like|want|need|tell|make|give|some|when|where|which|there|they|them|then|just|really|would|could|should|does|been|were|will|very|much|more|speaking|hello|into|also|here)$/;
-    const safe = w => w.length > 3 && !common.test(w) && !BAD_INVENTED.test(w);
+    const safe = w => w.length > 3 && !w.includes("'") && !common.test(w) && !BAD_INVENTED.test(w);
     const seeds = words.filter(safe).flatMap(w => this.byWord[w] || (this.dict.has(w) ? [] : [{ w, t: 'NN', p: -1, x: 0, f: 1, ...guessSound(w) }]));
     const out = [];
     const n = 2 + Math.floor(Math.random() * 3);
@@ -440,7 +506,7 @@ class MustardMilkGenerator {
       if (seeds.length && i < 2) {
         o.seeds = seeds;
         const tags = seeds.map(s => s.t);
-        o.starts = s => s.some(x => tags.includes(x.replace(/^~?\|/, '')) && x.includes('|'));
+        o.starts = s => s.some(x => tags.includes(x.replace(/^~?\||\+$/g, '')) && x.includes('|'));
       }
       if (heard.length > 1 && i === 0) o.vowels = heard;     // hum their tune back
       if (ask && i === 0) o.end = '.';                       // answer with confidence
@@ -484,10 +550,11 @@ function init() {
   document.getElementById('btn-generate').disabled = true;
 
   // Load model
-  fetch('model.json?v=2')
+  fetch('model.json?v=3')
     .then(r => r.json())
     .then(data => {
       generator = new MustardMilkGenerator(data);
+      generator.sense = document.getElementById('senseSlider').value / 100;
       generator.gibberish = document.getElementById('gibSlider').value / 100;
       document.getElementById('btn-generate').disabled = false;
       showEmpty();
@@ -518,6 +585,13 @@ function init() {
   gib.addEventListener('input', () => {
     document.getElementById('gibDisplay').textContent = gib.value;
     if (generator) generator.gibberish = gib.value / 100;
+  });
+
+  // Sense slider: where the tide sits. 0 = adrift, 100 = nearly lucid
+  const sense = document.getElementById('senseSlider');
+  sense.addEventListener('input', () => {
+    document.getElementById('senseDisplay').textContent = sense.value;
+    if (generator) generator.sense = sense.value / 100;
   });
 
   // Wire up buttons
